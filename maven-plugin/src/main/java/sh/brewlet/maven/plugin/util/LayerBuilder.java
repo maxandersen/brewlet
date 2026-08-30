@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 
@@ -112,7 +113,7 @@ public final class LayerBuilder {
         if (jars == null || jars.length == 0) {
             return null;
         }
-        java.util.Arrays.sort(jars, Comparator.comparing(File::getName));
+        Arrays.sort(jars, Comparator.comparing(File::getName));
         List<Dep> deps = new ArrayList<>();
         for (File jar : jars) {
             deps.add(new Dep(jar.getName(), jar.toPath(), false));

@@ -408,7 +408,14 @@ public class PushMojo extends AbstractBrewletMojo {
                 "--out", exportDir.getAbsolutePath(),
                 jbangSource);
         pb.inheritIO();
-        int rc = pb.start().waitFor();
+        Process process = pb.start();
+        int rc;
+        try {
+            rc = process.waitFor();
+        } catch (InterruptedException e) {
+            process.destroy();
+            throw e;
+        }
         if (rc != 0) {
             throw new IOException("jbang export portable exited with code " + rc
                     + ". Ensure jbang is installed (https://www.jbang.dev/download) and "

@@ -636,18 +636,23 @@ func cmdJBangPush(args []string) error {
 // resolveJBangBinary returns the jbang executable to use. Resolution order:
 // (1) an explicit --jbang flag value, (2) the JBANG environment variable,
 // (3) jbang found on PATH.
+//
+// Both the flag and the env var are resolved via exec.LookPath so that plain
+// command names (e.g. "--jbang jbang") work identically to absolute paths.
 func resolveJBangBinary(hint string) (string, error) {
 	if hint = strings.TrimSpace(hint); hint != "" {
-		if _, err := os.Stat(hint); err != nil {
+		p, err := exec.LookPath(hint)
+		if err != nil {
 			return "", fmt.Errorf("--jbang %q: %w", hint, err)
 		}
-		return hint, nil
+		return p, nil
 	}
 	if env := strings.TrimSpace(os.Getenv("JBANG")); env != "" {
-		if _, err := os.Stat(env); err != nil {
+		p, err := exec.LookPath(env)
+		if err != nil {
 			return "", fmt.Errorf("$JBANG=%q: %w", env, err)
 		}
-		return env, nil
+		return p, nil
 	}
 	p, err := exec.LookPath("jbang")
 	if err != nil {
