@@ -21,6 +21,35 @@ go -C core build ./...
 go -C core test ./...
 ```
 
+## JBang build-time pipeline
+
+[JBang](https://www.jbang.dev/) scripts and single-source `.java` files can be
+published directly as Brewlet artifacts using `brewlet jbang-push`. JBang is
+used **at build time only** — no JBang installation is required on Kubernetes
+nodes.
+
+```bash
+# Single-source hello-world (no external dependencies)
+brewlet jbang-push Hello.java demo/hello:1.0
+
+# Script with //DEPS declarations — deps become a classpath layer
+brewlet jbang-push orders.java apps/orders:2.3 \
+  --store ./target/oci
+```
+
+Internally, `jbang-push` runs `jbang export portable --out <tmpdir> <source>`,
+which produces a thin app JAR plus a `lib/` directory holding the resolved
+dependency JARs. The thin JAR and the dependency layer are published as a
+standard Brewlet OCI artifact with `entry.mode=classpath`. When the JBang
+script has no `//DEPS`, a self-contained fat JAR is produced and published with
+`entry.mode=jar` instead.
+
+The `--jbang` flag overrides the jbang binary (defaults to `$JBANG` env var,
+else `jbang` on PATH).
+
+See [proposal 0006](../specs/proposals/0006-jbang-build-pipeline.md) for the
+full design.
+
 ## Managed dependency bundles
 
 Platform teams can publish an approved dependency lock and deterministic

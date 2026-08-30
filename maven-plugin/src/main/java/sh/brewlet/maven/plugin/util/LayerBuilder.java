@@ -3,6 +3,7 @@ package sh.brewlet.maven.plugin.util;
 import sh.brewlet.maven.plugin.oci.ArtifactLayer;
 import sh.brewlet.maven.plugin.oci.MediaTypes;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -91,6 +92,32 @@ public final class LayerBuilder {
     /** Builds the single deterministic flat classpath layer used by dependency bundles. */
     public static ArtifactLayer buildBundle(List<Dep> deps) throws IOException {
         return pack("dependencies", deps == null ? List.of() : deps);
+    }
+
+    /**
+     * Builds a single classpath layer from all {@code .jar} files directly inside
+     * {@code dir}, sorted alphabetically for reproducibility. Designed for the
+     * JBang export pipeline: {@code jbang export portable} places dependency JARs
+     * in a {@code lib/} subdirectory alongside the thin app JAR; this method packs
+     * that directory as a {@code classpath.layer.v1+tar} layer so the shim can
+     * unpack them to {@code /app/lib} at runtime.
+     *
+     * @param dir  directory containing dependency JARs (e.g. the {@code lib/}
+     *             directory from {@code jbang export portable --out <dir> <source>})
+     * @return a single classpath layer, or {@code null} when {@code dir} contains
+     *         no JAR files
+     */
+    public static ArtifactLayer buildFromDirectory(File dir) throws IOException {
+        File[] jars = dir.listFiles((d, name) -> name.endsWith(".jar"));
+        if (jars == null || jars.length == 0) {
+            return null;
+        }
+        java.util.Arrays.sort(jars, Comparator.comparing(File::getName));
+        List<Dep> deps = new ArrayList<>();
+        for (File jar : jars) {
+            deps.add(new Dep(jar.getName(), jar.toPath(), false));
+        }
+        return pack("deps", deps);
     }
 
     /** Packs a set of dependencies into a single deterministic tar layer. */

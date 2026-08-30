@@ -10,10 +10,14 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
 	"crypto/ecdsa"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +42,8 @@ func main() {
 	switch os.Args[1] {
 	case "push":
 		err = cmdPush(os.Args[2:])
+	case "jbang-push":
+		err = cmdJBangPush(os.Args[2:])
 	case "inspect":
 		err = cmdInspect(os.Args[2:])
 	case "run":
@@ -73,7 +79,8 @@ func usage() {
 	fmt.Print(`Brewlet PoC — the JVM analogue to SpinKube
 
 USAGE:
-  brewlet push    <jar> <ref> [--format image|artifact] [--store DIR] [--config FILE] [--arch amd64,arm64] [--no-arch] [--classpath-layer TAR ...] [--dependency-bundle REF --dependency-lock FILE [--trusted-public-key PEM --trusted-signer-identity IDENTITY] [--signing-key PEM --builder-identity IDENTITY]] [--main-class CLASS] [--module-layer TAR ...] [--appcds-archive JSA]
+  brewlet push       <jar> <ref> [--format image|artifact] [--store DIR] [--config FILE] [--arch amd64,arm64] [--no-arch] [--classpath-layer TAR ...] [--dependency-bundle REF --dependency-lock FILE [--trusted-public-key PEM --trusted-signer-identity IDENTITY] [--signing-key PEM --builder-identity IDENTITY]] [--main-class CLASS] [--module-layer TAR ...] [--appcds-archive JSA]
+  brewlet jbang-push <source> <ref> [--format image|artifact] [--store DIR] [--arch amd64,arm64] [--no-arch] [--jbang BIN]
   brewlet dependency-bundle <classpath-tar> <ref> --name NAME --version VERSION --source-bom G:A:V --lock FILE [--signing-key PEM --signer-identity IDENTITY] [--compatible-jdks 21,25] [--store DIR]
   brewlet keygen --private FILE --public FILE
   brewlet inspect <ref>       [--store DIR] [--trusted-public-key PEM --trusted-signer-identity IDENTITY]
@@ -473,6 +480,315 @@ func resolveJavaBinary(hint string) (string, error) {
 		return "", fmt.Errorf("--appcds: no java found (set --appcds-java or JAVA_HOME, or put java on PATH): %w", err)
 	}
 	return p, nil
+}
+
+// cmdJBangPush runs jbang export portable on a Java source file, script, or
+// alias, then publishes the resulting thin JAR and dependency layer as a Brewlet
+// OCI artifact. JBang is used only at build time — no JBang installation is
+// required on Kubernetes nodes. See https://www.jbang.dev/documentation/guide/latest/export.html.
+//
+// When jbang export portable produces a lib/ directory alongside the app JAR,
+// the dependencies are packaged as a classpath layer (entry.mode=classpath) so
+// the shim launches java -cp <app.jar>:lib/* <MainClass>. When no lib/ is
+// produced (jbang bundled everything into one fat JAR), the artifact is published
+// with entry.mode=jar, identical to the normal brewlet push path.
+func cmdJBangPush(args []string) error {
+	fs := flag.NewFlagSet("jbang-push", flag.ExitOnError)
+	jbangBin := fs.String("jbang", "", "jbang binary or wrapper script (default: $JBANG env var, else jbang on PATH)")
+	store := fs.String("store", "./oci", "OCI layout directory")
+	format := fs.String("format", "image", "delivery format: \"image\" (default, kubelet-pullable) or \"artifact\"")
+	archFlag := fs.String("arch", "", "constrain scheduling to these architectures for a NON-portable JAR, comma-separated (amd64,arm64)")
+	noArch := fs.Bool("no-arch", false, "disable native-library auto-detection; publish arch-neutral")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 2 {
+		return fmt.Errorf("usage: jbang-push <source> <ref>\n\n" +
+			"  <source>  .java or .jsh file, or a JBang alias (e.g. hello@jbangdev)\n" +
+			"  <ref>     OCI reference, e.g. demo/hello:1.0.0\n\n" +
+			"  JBang is invoked at build time only; the produced JAR and deps are\n" +
+			"  published as a standard Brewlet artifact. No JBang on Kubernetes nodes.")
+	}
+	source, ref := pos[0], pos[1]
+
+	jbang, err := resolveJBangBinary(*jbangBin)
+	if err != nil {
+		return err
+	}
+
+	// Create a temporary directory for jbang export portable output.
+	tmpDir, err := os.MkdirTemp("", "brewlet-jbang-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// Run: jbang export portable --out <tmpDir> <source>
+	fmt.Printf("  jbang: exporting %s\n", source)
+	exportCmd := exec.Command(jbang, "export", "portable", "--out", tmpDir, source)
+	exportCmd.Stdout = os.Stdout
+	exportCmd.Stderr = os.Stderr
+	if err := exportCmd.Run(); err != nil {
+		return fmt.Errorf("jbang export portable: %w", err)
+	}
+
+	// Find the app JAR at the top level of the export directory.
+	appJar, err := findExportedJar(tmpDir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("  jbang: exported JAR → %s\n", filepath.Base(appJar))
+
+	// Check whether jbang produced a lib/ dependency directory.
+	libDir := filepath.Join(tmpDir, "lib")
+	hasDeps := false
+	if fi, statErr := os.Stat(libDir); statErr == nil && fi.IsDir() {
+		entries, _ := os.ReadDir(libDir)
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".jar") {
+				hasDeps = true
+				break
+			}
+		}
+	}
+
+	// Build the launch config. When lib/ holds dependencies the app JAR is thin
+	// and must be launched in classpath mode so the shim passes /app/lib/* to -cp.
+	var cfg artifact.JVMConfig
+	cfg.SchemaVersion = 1
+	cfg.MainJar = filepath.Base(appJar)
+
+	var cpLayers []string
+	if hasDeps {
+		mainClass, mcErr := readJarMainClass(appJar)
+		if mcErr != nil {
+			return fmt.Errorf("read Main-Class from %s: %w", cfg.MainJar, mcErr)
+		}
+		if mainClass == "" {
+			return fmt.Errorf("no Main-Class attribute in %s manifest; "+
+				"ensure the JBang script declares a main method or use //MAIN: <class>", cfg.MainJar)
+		}
+		cfg.Entry = artifact.Entry{
+			Mode:      "classpath",
+			MainClass: mainClass,
+			ClassPath: []string{cfg.MainJar, "lib/*"},
+		}
+		cpTar := filepath.Join(tmpDir, "jbang-deps.tar.gz")
+		if err := packDirAsClasspathTar(libDir, cpTar); err != nil {
+			return fmt.Errorf("pack classpath layer: %w", err)
+		}
+		cpLayers = []string{cpTar}
+		fmt.Printf("  jbang: packed %d dependency JAR(s) as classpath layer\n", countJarsInDir(libDir))
+	} else {
+		// No lib/: jbang produced a self-contained fat JAR; use jar mode.
+		cfg.Entry = artifact.Entry{Mode: "jar"}
+	}
+
+	// Resolve the optional arch constraint.
+	switch {
+	case len(splitArchFlag(*archFlag)) > 0:
+		cfg.Arch = splitArchFlag(*archFlag)
+	case *noArch:
+		// arch-neutral, leave nil
+	default:
+		scan, scanErr := artifact.ScanNativeArch(appJar)
+		if scanErr != nil {
+			return scanErr
+		}
+		if len(scan.Arches) > 0 {
+			cfg.Arch = scan.Arches
+			fmt.Printf("  jbang: detected native libraries → arch constraint %v\n", scan.Arches)
+		} else if len(scan.Unrecognized) > 0 {
+			fmt.Printf("  jbang: warning: %d native library(ies) found but arch unknown; publishing arch-neutral\n", len(scan.Unrecognized))
+		}
+	}
+
+	s := artifact.Store{Root: *store}
+	switch *format {
+	case "artifact":
+		desc, pushErr := s.PushWithCDS(ref, cfg, appJar, cpLayers, nil, "")
+		if pushErr != nil {
+			return pushErr
+		}
+		fmt.Printf("pushed %s\n  manifest: %s (%d bytes)\n  artifactType: %s\n  store: %s\n",
+			ref, desc.Digest, desc.Size, artifact.ArtifactType, *store)
+	case "image", "":
+		desc, pushErr := s.PushRunnableImageWithOptions(ref, cfg, appJar, cpLayers, nil, "", artifact.RunnableImageOptions{})
+		if pushErr != nil {
+			return pushErr
+		}
+		fmt.Printf("pushed %s (runnable OCI image — kubelet-pullable)\n  index: %s (%d bytes)\n  platforms: %v\n  store: %s\n",
+			ref, desc.Digest, desc.Size, artifact.RunnableArches(cfg), *store)
+	default:
+		return fmt.Errorf("unknown --format %q (want \"image\" or \"artifact\")", *format)
+	}
+	if hasDeps {
+		fmt.Printf("  entry.mode: classpath (thin JAR + dependency layer from jbang export)\n")
+	}
+	if len(cfg.Arch) > 0 {
+		fmt.Printf("  arch: %v (non-portable; steered onto matching nodes)\n", cfg.Arch)
+	}
+	fmt.Printf("  → JBang used at build time only; no JBang installation required on Kubernetes nodes.\n")
+	return nil
+}
+
+// resolveJBangBinary returns the jbang executable to use. Resolution order:
+// (1) an explicit --jbang flag value, (2) the JBANG environment variable,
+// (3) jbang found on PATH.
+func resolveJBangBinary(hint string) (string, error) {
+	if hint = strings.TrimSpace(hint); hint != "" {
+		if _, err := os.Stat(hint); err != nil {
+			return "", fmt.Errorf("--jbang %q: %w", hint, err)
+		}
+		return hint, nil
+	}
+	if env := strings.TrimSpace(os.Getenv("JBANG")); env != "" {
+		if _, err := os.Stat(env); err != nil {
+			return "", fmt.Errorf("$JBANG=%q: %w", env, err)
+		}
+		return env, nil
+	}
+	p, err := exec.LookPath("jbang")
+	if err != nil {
+		return "", fmt.Errorf("jbang not found (install from https://www.jbang.dev/download, or set --jbang / $JBANG): %w", err)
+	}
+	return p, nil
+}
+
+// findExportedJar returns the single top-level *.jar file produced by
+// jbang export portable. It returns an error when none or more than one JAR
+// is found at the top level of dir.
+func findExportedJar(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	var jars []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jar") {
+			jars = append(jars, filepath.Join(dir, e.Name()))
+		}
+	}
+	switch len(jars) {
+	case 0:
+		return "", fmt.Errorf("jbang export produced no JAR in %s; check that jbang is installed and the source compiles", dir)
+	case 1:
+		return jars[0], nil
+	default:
+		names := make([]string, len(jars))
+		for i, j := range jars {
+			names[i] = filepath.Base(j)
+		}
+		return "", fmt.Errorf("jbang export produced multiple top-level JARs in %s: %v", dir, names)
+	}
+}
+
+// readJarMainClass reads the Main-Class attribute from a JAR file's
+// META-INF/MANIFEST.MF. Returns ("", nil) when the manifest is absent or
+// the attribute is not set.
+func readJarMainClass(jarPath string) (string, error) {
+	zr, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return "", fmt.Errorf("open %q: %w", jarPath, err)
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.Name != "META-INF/MANIFEST.MF" {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return "", err
+		}
+		data, readErr := io.ReadAll(rc)
+		rc.Close()
+		if readErr != nil {
+			return "", readErr
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimRight(line, "\r")
+			if strings.HasPrefix(line, "Main-Class:") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "Main-Class:")), nil
+			}
+		}
+		return "", nil
+	}
+	return "", nil
+}
+
+// packDirAsClasspathTar creates a reproducible gzip+tar at outPath containing
+// all *.jar files from dir as flat entries (filename only, no directory prefix).
+// Files are sorted alphabetically for reproducibility. This format matches the
+// Brewlet classpath layer convention: the shim unpacks the tar under /app/lib,
+// and the launch config references them via the "lib/*" wildcard entry.
+func packDirAsClasspathTar(dir, outPath string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	f, err := os.Create(outPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jar") {
+			continue
+		}
+		fi, fiErr := e.Info()
+		if fiErr != nil {
+			tw.Close() //nolint:errcheck
+			gw.Close() //nolint:errcheck
+			return fiErr
+		}
+		hdr := &tar.Header{
+			Name:    e.Name(),
+			Mode:    0644,
+			Size:    fi.Size(),
+			ModTime: time.Time{}, // zero for reproducibility
+		}
+		if whErr := tw.WriteHeader(hdr); whErr != nil {
+			tw.Close() //nolint:errcheck
+			gw.Close() //nolint:errcheck
+			return whErr
+		}
+		src, openErr := os.Open(filepath.Join(dir, e.Name()))
+		if openErr != nil {
+			tw.Close() //nolint:errcheck
+			gw.Close() //nolint:errcheck
+			return openErr
+		}
+		_, copyErr := io.Copy(tw, src)
+		src.Close()
+		if copyErr != nil {
+			tw.Close() //nolint:errcheck
+			gw.Close() //nolint:errcheck
+			return copyErr
+		}
+	}
+	if err := tw.Close(); err != nil {
+		gw.Close() //nolint:errcheck
+		return err
+	}
+	return gw.Close()
+}
+
+// countJarsInDir returns the number of *.jar files directly inside dir (non-recursive).
+func countJarsInDir(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jar") {
+			n++
+		}
+	}
+	return n
 }
 
 func cmdInspect(args []string) error {
