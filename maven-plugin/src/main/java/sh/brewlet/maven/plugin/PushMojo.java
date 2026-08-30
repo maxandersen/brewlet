@@ -71,6 +71,55 @@ public class PushMojo extends AbstractBrewletMojo {
                     + "<image>registry.example.com/team/app:${project.version}</image>");
         }
 
+        // ---- JBang build-time pipeline ----------------------------------------
+        // When <jbangSource> is configured, jbang export portable is invoked first
+        // to compile the script and produce a thin JAR + lib/ dependency directory.
+        // The results are wired into the standard push flow: jarFile points to the
+        // exported JAR, and the dependency layer is built from lib/ instead of from
+        // Maven's resolved classpath. JBang is used at build time only — no JBang
+        // installation is required on Kubernetes nodes.
+        if (jbangSource != null && !jbangSource.isBlank()) {
+            if (dependencyBundle != null && !dependencyBundle.isBlank()) {
+                throw new MojoExecutionException(
+                        "<jbangSource> is mutually exclusive with <dependencyBundle>");
+            }
+            java.io.File exportDir = new java.io.File(
+                    project.getBuild().getDirectory(), "jbang-export");
+            try {
+                Files.createDirectories(exportDir.toPath());
+            } catch (IOException e) {
+                throw new MojoExecutionException(
+                        "Failed to create jbang export directory: " + e.getMessage(), e);
+            }
+            getLog().info("Brewlet: jbang export portable → " + exportDir.getPath());
+            try {
+                runJBangExport(exportDir);
+            } catch (IOException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new MojoExecutionException(
+                        "jbang export portable failed for " + jbangSource + ": " + e.getMessage(), e);
+            }
+            java.io.File appJar = findJBangExportedJar(exportDir);
+            if (appJar == null) {
+                throw new MojoExecutionException(
+                        "jbang export produced no JAR in " + exportDir + "; "
+                        + "verify that jbang is installed and '" + jbangSource + "' compiles");
+            }
+            getLog().info("Brewlet: jbang exported JAR: " + appJar.getName());
+            if (mainClass == null || mainClass.isBlank()) {
+                try {
+                    mainClass = JarInspector.effectiveMainClass(appJar);
+                } catch (IOException e) {
+                    getLog().warn("Could not read Main-Class from " + appJar.getName()
+                            + ": " + e.getMessage());
+                }
+            }
+            applyJBangExport(exportDir, appJar);
+        }
+        // ---- end JBang pipeline -----------------------------------------------
+
         java.io.File jar = resolveJarFile();
         VerifiedBundle verifiedBundle = null;
         DependencyBundle.Content managedBundle = null;
@@ -342,6 +391,46 @@ public class PushMojo extends AbstractBrewletMojo {
         }
         String[] parts = RegistryClient.splitRef(reference);
         return targetRegistry.equals(parts[0]) ? parts[1] : null;
+    }
+
+    /**
+     * Runs {@code jbang export portable --out <exportDir> <jbangSource>} and
+     * waits for it to complete. Process I/O is inherited so jbang's build output
+     * appears inline in the Maven console. Throws {@link IOException} when jbang
+     * exits with a non-zero code.
+     */
+    private void runJBangExport(java.io.File exportDir)
+            throws IOException, InterruptedException {
+        String binary = (jbangBinary != null && !jbangBinary.isBlank())
+                ? jbangBinary : "jbang";
+        ProcessBuilder pb = new ProcessBuilder(
+                binary, "export", "portable",
+                "--out", exportDir.getAbsolutePath(),
+                jbangSource);
+        pb.inheritIO();
+        Process process = pb.start();
+        int rc;
+        try {
+            rc = process.waitFor();
+        } catch (InterruptedException e) {
+            process.destroy();
+            throw e;
+        }
+        if (rc != 0) {
+            throw new IOException("jbang export portable exited with code " + rc
+                    + ". Ensure jbang is installed (https://www.jbang.dev/download) and "
+                    + jbangSource + " compiles.");
+        }
+    }
+
+    /**
+     * Returns the single top-level {@code .jar} file in {@code dir}, or
+     * {@code null} when none or more than one JAR is present (top-level only;
+     * {@code lib/*.jar} entries produced by jbang are excluded).
+     */
+    private static java.io.File findJBangExportedJar(java.io.File dir) {
+        java.io.File[] jars = dir.listFiles((d, name) -> name.endsWith(".jar"));
+        return (jars != null && jars.length == 1) ? jars[0] : null;
     }
 
 }

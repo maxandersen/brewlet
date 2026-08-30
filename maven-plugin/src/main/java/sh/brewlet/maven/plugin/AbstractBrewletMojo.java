@@ -283,6 +283,46 @@ public abstract class AbstractBrewletMojo extends AbstractMojo {
     @Parameter(defaultValue = "${project.build.directory}/brewlet")
     protected File outputDirectory;
 
+    /**
+     * Path or alias of a <a href="https://www.jbang.dev/">JBang</a> script or
+     * source file ({@code .java}, {@code .jsh}) to compile, export, and publish
+     * as a Brewlet artifact. When set, Brewlet runs
+     * {@code jbang export portable --out <target/jbang-export> <jbangSource>}
+     * before pushing, then packages the resulting thin JAR and its
+     * {@code lib/} dependencies as a classpath-layered artifact.
+     *
+     * <p><b>JBang is used at build time only</b> — no JBang installation is
+     * required on Kubernetes nodes. The published artifact is a standard Brewlet
+     * OCI image that Brewlet nodes run with the node-resident JDK.
+     *
+     * <p>Example:
+     * <pre>
+     * mvn brewlet:push -Dbrewlet.jbangSource=src/main/java/Hello.java \
+     *                  -Dbrewlet.image=registry.example.com/team/hello:1.0
+     * </pre>
+     *
+     * <p>Or in {@code pom.xml}:
+     * <pre>{@code
+     * <jbangSource>src/main/java/Hello.java</jbangSource>
+     * }</pre>
+     */
+    @Parameter(property = "brewlet.jbangSource")
+    protected String jbangSource;
+
+    /**
+     * JBang binary or wrapper script to invoke when {@link #jbangSource} is set.
+     * Defaults to {@code jbang} on PATH. Set to an absolute path when JBang is
+     * installed in a non-standard location, or to a wrapper such as
+     * {@code ./mvnw jbang:run}.
+     */
+    @Parameter(property = "brewlet.jbangBinary", defaultValue = "jbang")
+    protected String jbangBinary;
+
+    // Internal: dependency layers pre-built from a jbang export lib/ directory.
+    // When non-null, buildArtifactLayers() returns this list instead of resolving
+    // Maven runtime dependencies, because the deps already came from JBang.
+    private List<ArtifactLayer> jbangSourceLayers;
+
     // -----------------------------------------------------------------------
     // Config-inference helpers
     // -----------------------------------------------------------------------
@@ -579,6 +619,50 @@ public abstract class AbstractBrewletMojo extends AbstractMojo {
     }
 
     /**
+     * Applies a {@code jbang export portable} result to this mojo's configuration.
+     * Called from {@link PushMojo} when {@link #jbangSource} is set, before the
+     * standard {@link #buildConfig()} and {@link #buildArtifactLayers(String)} calls.
+     *
+     * <p>Side effects:
+     * <ul>
+     *   <li>Sets {@link #jarFile} to the exported app JAR.</li>
+     *   <li>When the {@code lib/} directory from the export contains JARs, sets
+     *       {@link #entryMode} to {@code "classpath"}, {@link #layered} to
+     *       {@code true}, and stores the pre-built dependency layer so that
+     *       {@link #buildArtifactLayers(String)} returns it instead of resolving
+     *       Maven dependencies.</li>
+     * </ul>
+     *
+     * @param exportDir directory produced by {@code jbang export portable --out}
+     * @param appJar    the single top-level JAR file found in {@code exportDir}
+     */
+    protected void applyJBangExport(File exportDir, File appJar) throws MojoExecutionException {
+        this.jarFile = appJar;
+        File libDir = new File(exportDir, "lib");
+        if (!libDir.isDirectory()) {
+            return; // Fat JAR with no separate deps; jar mode will be inferred normally.
+        }
+        ArtifactLayer depsLayer;
+        try {
+            depsLayer = LayerBuilder.buildFromDirectory(libDir);
+        } catch (IOException e) {
+            throw new MojoExecutionException(
+                    "Failed to build classpath layer from jbang export lib/ directory: "
+                    + e.getMessage(), e);
+        }
+        if (depsLayer == null) {
+            return; // lib/ exists but is empty; treat as fat JAR.
+        }
+        // Force classpath entry mode so buildConfig() wires entry.classPath correctly.
+        if (this.entryMode == null || this.entryMode.isBlank()) {
+            this.entryMode = "classpath";
+        }
+        // layered=true causes buildConfig() to set entry.classPath=[mainJar, "lib/*"].
+        this.layered = true;
+        this.jbangSourceLayers = List.of(depsLayer);
+    }
+
+    /**
      * Builds the ordered dependency layers for the artifact from the project's
      * resolved runtime dependency tree ({@link MavenProject#getArtifacts()}).
      * Returns an empty list when {@link #layered} is disabled or the project has
@@ -592,6 +676,12 @@ public abstract class AbstractBrewletMojo extends AbstractMojo {
      */
     protected List<ArtifactLayer> buildArtifactLayers(String resolvedEntryMode)
             throws MojoExecutionException {
+        // When jbangSource is configured, the dependency layers come from jbang
+        // export portable's lib/ directory, not from Maven's dependency resolution.
+        if (jbangSourceLayers != null) {
+            return jbangSourceLayers;
+        }
+
         if (!layered) {
             return List.of();
         }

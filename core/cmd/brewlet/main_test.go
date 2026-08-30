@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -157,4 +158,180 @@ func writeCLIZip(t *testing.T, path, name string) {
 func sha256Hex(content []byte) string {
 	sum := sha256.Sum256(content)
 	return hex.EncodeToString(sum[:])
+}
+
+// ---- jbang-push helper tests ----
+
+func TestReadJarMainClass(t *testing.T) {
+	dir := t.TempDir()
+	jarPath := filepath.Join(dir, "app.jar")
+
+	// Write a JAR with a Main-Class manifest entry.
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	mf, err := zw.Create("META-INF/MANIFEST.MF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mf.Write([]byte("Manifest-Version: 1.0\r\nMain-Class: com.example.App\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jarPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readJarMainClass(jarPath)
+	if err != nil {
+		t.Fatalf("readJarMainClass: %v", err)
+	}
+	if got != "com.example.App" {
+		t.Errorf("got %q, want \"com.example.App\"", got)
+	}
+}
+
+func TestReadJarMainClassAbsent(t *testing.T) {
+	dir := t.TempDir()
+	jarPath := filepath.Join(dir, "no-main.jar")
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	mf, err := zw.Create("META-INF/MANIFEST.MF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mf.Write([]byte("Manifest-Version: 1.0\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jarPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readJarMainClass(jarPath)
+	if err != nil {
+		t.Fatalf("readJarMainClass: %v", err)
+	}
+	if got != "" {
+		t.Errorf("got %q, want empty string when Main-Class absent", got)
+	}
+}
+
+func TestFindExportedJarSingle(t *testing.T) {
+	dir := t.TempDir()
+	jarPath := filepath.Join(dir, "hello.jar")
+	if err := os.WriteFile(jarPath, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// lib/ dir should be ignored (only top-level JARs are the app)
+	libDir := filepath.Join(dir, "lib")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "dep.jar"), []byte("dep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := findExportedJar(dir)
+	if err != nil {
+		t.Fatalf("findExportedJar: %v", err)
+	}
+	if filepath.Base(got) != "hello.jar" {
+		t.Errorf("got %q, want hello.jar", got)
+	}
+}
+
+func TestFindExportedJarNone(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := findExportedJar(dir); err == nil {
+		t.Error("expected error for empty dir, got nil")
+	}
+}
+
+func TestFindExportedJarMultiple(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.jar", "b.jar"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("fake"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := findExportedJar(dir); err == nil {
+		t.Error("expected error for multiple JARs, got nil")
+	}
+}
+
+func TestPackDirAsClasspathTar(t *testing.T) {
+	dir := t.TempDir()
+	// Write two fake dependency JARs.
+	deps := map[string][]byte{
+		"commons-lang.jar": []byte("lang-content"),
+		"guava.jar":        []byte("guava-content"),
+	}
+	for name, content := range deps {
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A non-JAR file should be excluded.
+	if err := os.WriteFile(filepath.Join(dir, "readme.txt"), []byte("ignored"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outPath := filepath.Join(dir, "out.tar.gz")
+	if err := packDirAsClasspathTar(dir, outPath); err != nil {
+		t.Fatalf("packDirAsClasspathTar: %v", err)
+	}
+
+	// Read back and verify the archive contents.
+	f, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	// The archive is gzip+tar; decompress and read entries.
+	found := map[string][]byte{}
+	rawBytes, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(rawBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gr)
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			break
+		}
+		var content bytes.Buffer
+		if _, err := content.ReadFrom(tr); err != nil {
+			t.Fatal(err)
+		}
+		found[hdr.Name] = content.Bytes()
+		// Timestamps must be zero (Unix epoch) for reproducibility.
+		if hdr.ModTime.Unix() != 0 {
+			t.Errorf("entry %s has non-epoch mtime %v (want Unix epoch 0 for reproducibility)", hdr.Name, hdr.ModTime)
+		}
+	}
+	gr.Close()
+
+	for name, want := range deps {
+		got, ok := found[name]
+		if !ok {
+			t.Errorf("entry %q not found in archive", name)
+			continue
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("entry %q content mismatch", name)
+		}
+	}
+	if _, ok := found["readme.txt"]; ok {
+		t.Error("readme.txt should not be included in classpath tar")
+	}
 }

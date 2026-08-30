@@ -153,6 +153,44 @@ not written into the artifact.
 
 ---
 
+## JBang build-time pipeline
+
+The `brewlet:push` goal accepts a `<jbangSource>` parameter to compile and
+publish a [JBang](https://www.jbang.dev/) script directly, without a pre-built
+JAR. JBang is invoked at **build time only** — no JBang installation is
+required on Kubernetes nodes.
+
+```bash
+# Compile a JBang script and push it as a Brewlet artifact in one step
+mvn sh.brewlet:brewlet-maven-plugin:0.1.0:push \
+  -Dbrewlet.image=registry.example.com/team/hello:1.0 \
+  -Dbrewlet.jbangSource=src/main/java/Hello.java
+```
+
+Or in `pom.xml`:
+
+```xml
+<configuration>
+  <image>registry.example.com/team/hello:${project.version}</image>
+  <jbangSource>src/main/java/Hello.java</jbangSource>
+</configuration>
+```
+
+| Parameter | Property | Default | Description |
+|-----------|----------|---------|-------------|
+| `jbangSource` | `brewlet.jbangSource` | — | `.java`/`.jsh` path or JBang alias to export before pushing |
+| `jbangBinary` | `brewlet.jbangBinary` | `jbang` | JBang binary (path or name on PATH) |
+
+Internally the plugin runs `jbang export portable --out target/jbang-export <jbangSource>`,
+which produces a thin app JAR plus a `lib/` directory of dependency JARs. When
+`lib/` is non-empty, the plugin sets `entry.mode=classpath` and packages the
+deps as a classpath layer (deduplicating unchanged deps across rebuilds). When
+the script has no `//DEPS`, a fat JAR is published with `entry.mode=jar`. The
+export output lives under `target/jbang-export/` and is cleaned by `mvn clean`.
+
+See [proposal 0006](../specs/proposals/0006-jbang-build-pipeline.md) for the
+design rationale.
+
 ## Managed dependency bundles
 
 Publish a reusable bundle from a Maven project:
